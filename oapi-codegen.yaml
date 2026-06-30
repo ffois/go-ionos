@@ -1,0 +1,10 @@
+package: ionos
+output: pkg.gen.go
+generate:
+  models: true
+  client: true
+output-options:
+  user-templates:
+    imports.tmpl: ./templates/imports.tmpl
+    client.tmpl: ./templates/client.tmpl
+    client-with-responses.tmpl: ./templates/client-with-responses.tmpl

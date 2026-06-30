@@ -1,0 +1,5 @@
+{{- /* Override to suppress the default ...WithResponses client.
+The cloudflare-go style client lives entirely in client.tmpl.
+A bare action keeps this template non-empty so Go's text/template
+actually replaces the built-in one, while emitting nothing. */ -}}
+{{- "" -}}

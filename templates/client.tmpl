@@ -1,0 +1,178 @@
+{{$root := .}}
+// defaultBaseURL is the production IONOS DNS endpoint.
+const defaultBaseURL = "https://dns.hosting.ionos.com"
+
+// APIError is returned when the IONOS DNS API responds with a non-2xx status.
+type APIError struct {
+	StatusCode int
+	Errors     []Error
+}
+
+func (e *APIError) Error() string {
+	if len(e.Errors) > 0 {
+		msgs := make([]string, 0, len(e.Errors))
+		for _, er := range e.Errors {
+			code, msg := "", ""
+			if er.Code != nil {
+				code = *er.Code
+			}
+			if er.Message != nil {
+				msg = *er.Message
+			}
+			msgs = append(msgs, fmt.Sprintf("%s: %s", code, msg))
+		}
+		return fmt.Sprintf("ionos dns: http %d: %s", e.StatusCode, strings.Join(msgs, "; "))
+	}
+	return fmt.Sprintf("ionos dns: http %d", e.StatusCode)
+}
+
+// Client is the IONOS DNS API client. Build it with NewClient.
+// The service fields below are derived from the OpenAPI operation tags.
+type Client struct {
+	baseURL  string
+	apiKey   string
+	httpOpts []http.RequestOption
+{{range $i, $op := $root}}{{if gt (len $op.Spec.Tags) 0}}{{$tag := index $op.Spec.Tags 0}}{{$first := true}}{{range $prev := slice $root 0 $i}}{{if and (gt (len $prev.Spec.Tags) 0) (eq (index $prev.Spec.Tags 0) $tag)}}{{$first = false}}{{end}}{{end}}{{if $first}}
+	{{ucFirst (camelCase $tag)}} *{{ucFirst (camelCase $tag)}}Service{{end}}{{end}}{{end}}
+}
+{{range $i, $op := $root}}{{if gt (len $op.Spec.Tags) 0}}{{$tag := index $op.Spec.Tags 0}}{{$first := true}}{{range $prev := slice $root 0 $i}}{{if and (gt (len $prev.Spec.Tags) 0) (eq (index $prev.Spec.Tags 0) $tag)}}{{$first = false}}{{end}}{{end}}{{if $first}}
+// {{ucFirst (camelCase $tag)}}Service groups operations tagged {{printf "%q" $tag}}.
+type {{ucFirst (camelCase $tag)}}Service struct{ client *Client }
+{{end}}{{end}}{{end}}
+// ClientOption configures a Client during NewClient.
+type ClientOption func(*Client)
+
+// WithAPIKey sets the X-API-Key used to authenticate every request.
+func WithAPIKey(apiKey string) ClientOption {
+	return func(c *Client) { c.apiKey = apiKey }
+}
+
+// WithBaseURL overrides the default endpoint (useful for tests/mocks).
+func WithBaseURL(baseURL string) ClientOption {
+	return func(c *Client) { c.baseURL = strings.TrimRight(baseURL, "/") }
+}
+
+// WithProxy routes requests through the given proxy URL.
+func WithProxy(proxyURL string) ClientOption {
+	return func(c *Client) { c.httpOpts = append(c.httpOpts, http.Proxy(proxyURL)) }
+}
+
+// WithTimeout sets a per-request timeout.
+func WithTimeout(d time.Duration) ClientOption {
+	return func(c *Client) { c.httpOpts = append(c.httpOpts, http.Timeout(d)) }
+}
+
+// WithRetries enables automatic retries on non-2xx responses.
+func WithRetries(count int) ClientOption {
+	return func(c *Client) { c.httpOpts = append(c.httpOpts, http.Retries(count)) }
+}
+
+// NewClient builds a Client with the production endpoint by default.
+func NewClient(opts ...ClientOption) *Client {
+	c := &Client{baseURL: defaultBaseURL}
+	for _, o := range opts {
+		o(c)
+	}
+{{range $i, $op := $root}}{{if gt (len $op.Spec.Tags) 0}}{{$tag := index $op.Spec.Tags 0}}{{$first := true}}{{range $prev := slice $root 0 $i}}{{if and (gt (len $prev.Spec.Tags) 0) (eq (index $prev.Spec.Tags 0) $tag)}}{{$first = false}}{{end}}{{end}}{{if $first}}	c.{{ucFirst (camelCase $tag)}} = &{{ucFirst (camelCase $tag)}}Service{client: c}
+{{end}}{{end}}{{end}}	return c
+}
+
+// doRaw performs a request and returns the raw response body, mapping any
+// non-2xx status onto a typed *APIError.
+func (c *Client) doRaw(ctx context.Context, method, path string, query url.Values, body any) ([]byte, error) {
+	_ = ctx
+	endpoint := c.baseURL + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	headers := map[string]string{"X-API-Key": c.apiKey}
+	opts := make([]http.RequestOption, 0, len(c.httpOpts)+3)
+	if body != nil {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		headers["Content-Type"] = "application/json"
+		opts = append(opts, http.Body(payload))
+	}
+	opts = append(opts, http.Method(method), http.Headers(headers))
+	opts = append(opts, c.httpOpts...)
+	res, err := http.ExecuteRequest(endpoint, opts...)
+	if res == nil {
+		return nil, err
+	}
+	if res.StatusCode >= 400 {
+		apiErr := &APIError{StatusCode: res.StatusCode}
+		_ = json.Unmarshal(res.Body, &apiErr.Errors)
+		return nil, apiErr
+	}
+	return res.Body, nil
+}
+
+// do performs a request and unmarshals a successful response into T.
+func do[T any](c *Client, ctx context.Context, method, path string, query url.Values, body any) (T, error) {
+	var out T
+	raw, err := c.doRaw(ctx, method, path, query, body)
+	if err != nil {
+		return out, err
+	}
+	if len(raw) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// doVoid performs a request whose success response carries no payload.
+func (c *Client) doVoid(ctx context.Context, method, path string, query url.Values, body any) error {
+	_, err := c.doRaw(ctx, method, path, query, body)
+	return err
+}
+
+{{/* One method per operation. Everything is derived from the spec:
+- service receiver  : first operation tag
+- return type       : JSON schema of the first 2xx response
+- method name       : a clean REST verb derived from the HTTP method and
+                      whether the path targets a collection or a single item
+                      (path ending in a "{param}"). On a name clash within the
+                      same service, both colliding methods fall back to their
+                      operationId so the generated code always compiles. */}}
+{{range $op := $root}}
+{{- if gt (len $op.Spec.Tags) 0}}
+{{- $opid := $op.OperationId}}
+{{- $tag := index $op.Spec.Tags 0}}
+{{- $hasParams := $op.RequiresParamObject}}
+{{- $hasBody := $op.HasBody}}
+{{- $svc := printf "%sService" (ucFirst (camelCase $tag))}}
+{{- $ret := ""}}
+{{- range $op.Responses}}{{if and (gt (len .StatusCode) 0) (eq (slice .StatusCode 0 1) "2")}}{{range .Contents}}{{if eq .ContentType "application/json"}}{{$ret = .Schema.GoType}}{{end}}{{end}}{{end}}{{end}}
+{{- /* clean REST verb from HTTP method + collection/item shape (path ends in "}") */}}
+{{- $n1 := len (slice $op.Path 1)}}{{$isItem := eq (slice $op.Path $n1) "}"}}
+{{- $m := $op.Method}}{{$name := $opid}}
+{{- if $isItem}}{{if eq $m "GET"}}{{$name = "Get"}}{{else if eq $m "PUT"}}{{$name = "Update"}}{{else if eq $m "PATCH"}}{{$name = "Patch"}}{{else if eq $m "DELETE"}}{{$name = "Delete"}}{{else if eq $m "POST"}}{{$name = "Create"}}{{end}}{{else}}{{if eq $m "GET"}}{{$name = "List"}}{{else if eq $m "POST"}}{{$name = "Create"}}{{else if eq $m "PUT"}}{{$name = "ReplaceAll"}}{{else if eq $m "PATCH"}}{{$name = "PatchAll"}}{{else if eq $m "DELETE"}}{{$name = "DeleteAll"}}{{end}}{{end}}
+{{- /* collision guard: if another op in the same service derives the same verb, both fall back to operationId */}}
+{{- $dup := false}}
+{{- range $prev := $root}}{{if and (ne $prev.OperationId $opid) (gt (len $prev.Spec.Tags) 0) (eq (index $prev.Spec.Tags 0) $tag)}}{{$pn1 := len (slice $prev.Path 1)}}{{$pIsItem := eq (slice $prev.Path $pn1) "}"}}{{$pm := $prev.Method}}{{$pname := $prev.OperationId}}{{if $pIsItem}}{{if eq $pm "GET"}}{{$pname = "Get"}}{{else if eq $pm "PUT"}}{{$pname = "Update"}}{{else if eq $pm "PATCH"}}{{$pname = "Patch"}}{{else if eq $pm "DELETE"}}{{$pname = "Delete"}}{{else if eq $pm "POST"}}{{$pname = "Create"}}{{end}}{{else}}{{if eq $pm "GET"}}{{$pname = "List"}}{{else if eq $pm "POST"}}{{$pname = "Create"}}{{else if eq $pm "PUT"}}{{$pname = "ReplaceAll"}}{{else if eq $pm "PATCH"}}{{$pname = "PatchAll"}}{{else if eq $pm "DELETE"}}{{$pname = "DeleteAll"}}{{end}}{{end}}{{if eq $pname $name}}{{$dup = true}}{{end}}{{end}}{{end}}
+{{- if $dup}}{{$name = $opid}}{{end}}
+
+// {{$name}} -> {{$op.Method}} {{$op.Path}} ({{$opid}})
+func (s *{{$svc}}) {{$name}}(ctx context.Context{{genParamArgs $op.PathParams}}{{if $hasParams}}, params *{{$opid}}Params{{end}}{{if $hasBody}}, body {{$opid}}JSONRequestBody{{end}}) ({{if $ret}}{{$ret}}, {{end}}error) {
+	path := fmt.Sprintf("{{genParamFmtString $op.Path}}"{{genParamNames $op.PathParams}})
+{{- if $hasParams}}
+	q := url.Values{}
+	if params != nil {
+{{- range $op.QueryParams}}
+		if params.{{.GoName}} != nil {
+			q.Set("{{.ParamName}}", *params.{{.GoName}})
+		}
+{{- end}}
+	}
+{{- else}}
+	var q url.Values
+{{- end}}
+	{{if $ret}}return do[{{$ret}}](s.client, ctx, "{{$op.Method}}", path, q, {{if $hasBody}}body{{else}}nil{{end}}){{else}}return s.client.doVoid(ctx, "{{$op.Method}}", path, q, {{if $hasBody}}body{{else}}nil{{end}}){{end}}
+}
+{{- end}}
+{{end -}}
