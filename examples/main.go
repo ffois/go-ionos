@@ -112,8 +112,7 @@ func main() {
 // handle turns a typed *APIError into a readable message and passes other
 // errors through unchanged.
 func handle(err error) error {
-	var apiErr *ionos.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*ionos.APIError](err); ok {
 		return fmt.Errorf("API responded %d: %s", apiErr.StatusCode, apiErr.Error())
 	}
 	return err
